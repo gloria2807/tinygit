@@ -9,14 +9,17 @@ G = ".git"
 PACKS = {}  # object id -> (memory-mapped packfile, offset); filled on first lookup
 
 
+# Keep command-line failures concise and consistently prefixed for both people and scripts.
 def die(msg):
     sys.exit(f"tinygit: {msg}")
 
 
+# Centralise .git path construction so object and reference operations share one layout.
 def path(*parts):
     return os.path.join(G, *parts)
 
 
+# Select the repository hash format once; Git object IDs depend on hashing the complete object header and body.
 @functools.lru_cache(maxsize=None)
 def algo():
     # Repositories made with --object-format=sha256 announce it in .git/config.
@@ -26,6 +29,7 @@ def algo():
 
 # ---- object store: loose objects and packfiles ----------------------------
 
+# Git hashes the type, byte length, NUL separator and payload, not the payload alone.
 def write_obj(kind, data):
     raw = f"{kind} {len(data)}".encode() + b"\0" + data
     sha = algo()(raw).hexdigest()
@@ -36,6 +40,7 @@ def write_obj(kind, data):
     return sha
 
 
+# Prefer loose objects, then fall back to the pack index so packed repositories remain readable.
 def read_obj(sha):
     loose = Path(path("objects", sha[:2], sha[2:]))
     if loose.exists():
@@ -49,6 +54,7 @@ def read_obj(sha):
     raise ValueError(f"object {sha[:7]} not found")
 
 
+# Build one in-memory lookup from object ID to packfile offset; later reads avoid rescanning index files.
 def pack_index():
     if PACKS:
         return PACKS
@@ -64,6 +70,7 @@ def pack_index():
     return PACKS
 
 
+# A packed object's compressed stream ends at zlib EOF; the pack format does not store its compressed byte length.
 def inflate(buf, pos):
     stream, out = zlib.decompressobj(), b""
     while not stream.eof and pos < len(buf):  # the pack records no compressed sizes, so feed until it ends
@@ -72,6 +79,7 @@ def inflate(buf, pos):
     return out if stream.eof else die("truncated pack data")
 
 
+# Decode a packed entry, resolving delta entries against their base before returning the full object.
 @functools.lru_cache(maxsize=512)
 def pack_object(pack, off):
     kind, pos = (pack[off] >> 4) & 7, off + 1
@@ -93,6 +101,7 @@ def pack_object(pack, off):
     return base_kind, apply_delta(base, inflate(pack, pos))
 
 
+# Git deltas describe a result as copies from the base plus literal insertions.
 def apply_delta(base, delta):
     pos, out = 0, bytearray()
     for _ in range(2):  # skip the base-size and result-size varints
@@ -114,6 +123,7 @@ def apply_delta(base, delta):
     return bytes(out)
 
 
+# Convert a raw commit object into the fields needed for history traversal and display.
 @functools.lru_cache(maxsize=None)
 def parse_commit(sha):
     kind, data = read_obj(sha)
@@ -125,6 +135,7 @@ def parse_commit(sha):
             "committer": field("committer")[0], "msg": msg.strip()}
 
 
+# Tree entries contain mode, name and a raw object ID whose width depends on the repository hash format.
 def parse_tree(sha):
     data, pos, out, size = read_obj(sha)[1], 0, [], algo()().digest_size
     while pos < len(data):
@@ -135,6 +146,7 @@ def parse_tree(sha):
     return out
 
 
+# Recursively enumerate files in a tree while retaining their repository-relative paths and modes.
 def walk(tree, prefix="", skip=None):
     # skip: optional set of ids already visited, so each object is yielded once across many commits.
     for mode, name, sha in parse_tree(tree):
@@ -148,6 +160,7 @@ def walk(tree, prefix="", skip=None):
             yield prefix + name, mode, sha
 
 
+# Rebuild Git tree objects from a flat path map, grouping nested paths into child trees.
 def write_tree(files):
     entries, subdirs = [], {}
     for p, (mode, data) in files.items():
@@ -165,6 +178,7 @@ def write_tree(files):
 
 # ---- references and history -----------------------------------------------
 
+# Combine loose refs with packed-refs because Git may store references in either place.
 def refs():
     packed = Path(path("packed-refs"))
     lines = packed.read_text().splitlines() if packed.exists() else []
@@ -177,21 +191,25 @@ def refs():
     return found
 
 
+# Resolve the symbolic branch name or detached commit ID recorded in .git/HEAD.
 def head_ref():
     # A branch HEAD reads "ref: refs/heads/main"; a detached HEAD holds a bare commit id.
     return Path(path("HEAD")).read_text().strip().removeprefix("ref: ")
 
 
+# Turn HEAD into its current commit ID regardless of whether HEAD is attached or detached.
 def head_sha():
     ref = head_ref()
     return refs().get(ref) if ref.startswith("refs/") else ref
 
 
+# Follow annotated tag objects until the referenced commit is reached.
 def peel(sha):
     kind, data = read_obj(sha)  # annotated tags wrap the commit they point to
     return peel(data.split()[1].decode()) if kind == "tag" else sha
 
 
+# Walk parent links from every supplied ref tip; this includes commits not on the current branch.
 def reachable(tips):
     seen, stack = set(), [peel(t) for t in tips]
     while stack:
@@ -202,6 +220,7 @@ def reachable(tips):
     return sorted(seen, key=lambda s: int(parse_commit(s)["committer"].split()[-2]))  # oldest first
 
 
+# Resolve branch names, tags, abbreviated object IDs and simple first-parent ancestry expressions.
 def resolve(rev):
     base, _, back = rev.partition("~")
     names = {r.split("/", 2)[-1]: s for r, s in refs().items()}  # "main", "v1.0" and "origin/main" all work
@@ -216,10 +235,12 @@ def resolve(rev):
 
 # ---- snapshots ----------------------------------------------
 
+# Materialise a commit tree as path-to-(mode, bytes), which makes comparisons straightforward.
 def commit_files(sha):
     return {p: (m, read_obj(s)[1]) for p, m, s in walk(parse_commit(sha)["tree"])}
 
 
+# Snapshot the working directory without reading the repository's own .git metadata.
 def working_files():
     out = {}
     for root, dirs, names in os.walk("."):
@@ -235,6 +256,7 @@ def working_files():
     return out
 
 
+# Report only paths whose presence or contents differ between two snapshots.
 def changes(left, right):
     return [("A" if p not in left else "D" if p not in right else "M", p)
             for p in sorted(set(left) | set(right)) if left.get(p) != right.get(p)]
@@ -255,10 +277,12 @@ FAST = re.compile(KEYWORDS + r"[a-z0-9+/=_-]{16,}")  # same rule for lower-cased
 RULE_START = re.compile("|".join(rx.pattern for _, rx in RULES))
 
 
+# Estimate character unpredictability to distinguish random-looking credentials from ordinary words.
 def entropy(s):
     return -sum(n / len(s) * math.log2(n / len(s)) for n in map(s.count, set(s)))
 
 
+# Inspect text files for known credential formats and likely high-entropy assigned values.
 def scan(data):
     text = data.decode(errors="replace") if b"\0" not in data[:8000] else ""  # binaries are skipped
     low, lines = text.lower(), text.split("\n")
@@ -275,6 +299,7 @@ def scan(data):
             yield number, label, value
 
 
+# Scan each distinct tree reachable from refs; shared trees are skipped to avoid repeated blob work.
 def audit():
     findings, seen = [], set()
     for sha in reachable(refs().values()):  # every branch, tag and remote, oldest commit first
@@ -290,6 +315,7 @@ def audit():
 
 # ---- commands --------------------------------------------------------------
 
+# Create the minimum Git directory structure needed for a new repository.
 def cmd_init(args):
     if os.path.exists(G):
         die("repository already exists")
@@ -301,6 +327,7 @@ def cmd_init(args):
     print(f"initialized empty repository in {os.path.abspath(G)}")
 
 
+# Snapshot the whole working tree and write a real Git commit object on the current branch.
 def cmd_commit(args):
     words, ref, files = [a for a in args if a not in ("-m", "--force")], head_ref(), working_files()
     if not words or not words[-1].strip():
@@ -322,6 +349,7 @@ def cmd_commit(args):
     print(f"[{ref.split('/')[-1]} {sha[:7]}] {words[-1].splitlines()[0]}")
 
 
+# Display reachable commits newest first, while reachable() provides a timestamp-sorted history.
 def cmd_log(args):
     for sha in reachable([head_sha() or die("no commits yet")])[::-1][:int(args[0]) if args else None]:
         c = parse_commit(sha)
@@ -331,6 +359,7 @@ def cmd_log(args):
         print("\n    " + c["msg"].replace("\n", "\n    ") + "\n")
 
 
+# Compare a selected commit with another commit or with the current working tree.
 def cmd_diff(args):
     left = commit_files(resolve(args[0] if args else "HEAD"))
     right = commit_files(resolve(args[1])) if len(args) > 1 else working_files()
@@ -353,6 +382,7 @@ def cmd_diff(args):
 
 
 
+# Print masked findings and return a failing status when history contains possible secrets.
 def cmd_audit(args):
     findings = audit()
     for sha, p, number, label, value in findings:
@@ -361,6 +391,7 @@ def cmd_audit(args):
     return 1 if findings else 0  # a non-zero exit lets CI fail the build
 
 
+# Publish the repository using Git's dumb HTTP layout so an ordinary git clone can fetch it.
 def cmd_serve(args):
     if audit() and "--force" not in args:
         die("refusing to serve: history has possible secrets (run 'audit', or pass --force)")
@@ -376,10 +407,12 @@ def cmd_serve(args):
     http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
 
 
+# Keep command dispatch explicit: each public command has one dedicated handler.
 COMMANDS = {"init": cmd_init, "commit": cmd_commit, "log": cmd_log, "diff": cmd_diff,
             "audit": cmd_audit, "serve": cmd_serve}
 
 
+# Validate the command and repository context, then convert expected input and storage errors into clean CLI messages.
 def main(argv):
     if not argv or argv[0] not in COMMANDS:
         die("usage: tinygit {" + ",".join(COMMANDS) + "} [args]")
@@ -393,5 +426,6 @@ def main(argv):
         die(f"{argv[0]} failed: {err}")
 
 
+# Run the CLI only when this file is executed, not when its functions are imported by tests.
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
