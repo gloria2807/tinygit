@@ -373,15 +373,6 @@ def cmd_diff(args):
         for line in difflib.unified_diff(a, b, f"a/{p}", f"b/{p}", lineterm=""):
             print(line)
 
-
-
-
-
-
-
-
-
-
 # Print masked findings and return a failing status when history contains possible secrets.
 def cmd_audit(args):
     findings = audit()
