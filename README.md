@@ -276,6 +276,8 @@ The goal was to build a useful, working tool within a strict implementation budg
 **Team:** ENYI GLORIA
 **Repository:** https://github.com/gloria2807/tinygit  
 **Demonstration:** [Demo Video](https://drive.google.com/file/d/19OG-J52su-0B88C5EXpV_5yHvRQFmQon/view?usp=drivesdk)
-https://github.com/user-attachments/assets/d56bf8c6-6228-4dc5-89aa-ae4e8bbbd41b
+[Watch video](
 
+https://github.com/user-attachments/assets/5e806949-a068-41b5-96b2-8bbe43e63dd8
 
+)
